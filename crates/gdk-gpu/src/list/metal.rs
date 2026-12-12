@@ -1628,13 +1628,24 @@ impl Recording {
                                 } else {
                                     (delta / step) as u32
                                 };
-                                let (gpu, bsize, tex) = twin.slot_resource(index);
+                                let (gpu, bsize, tex, buf_handle, buf_va) = twin.slot_resource(index);
                                 if gpu != 0 && bsize != 0 {
                                     let range = (gpu, gpu.saturating_add(bsize));
                                     if is_uav {
                                         acc.buf_writes.push(range);
-                                        acc.buf_write_handles_overflow = true;
-                                        acc.buf_write_handles.clear();
+                                        if buf_handle != 0 && buf_va != 0 && !acc.buf_write_handles_overflow {
+                                            if !acc.buf_write_handles.iter().any(|&(h, _)| h == buf_handle) {
+                                                if acc.buf_write_handles.len() < 8 {
+                                                    acc.buf_write_handles.push((buf_handle, Some((buf_va, bsize))));
+                                                } else {
+                                                    acc.buf_write_handles_overflow = true;
+                                                    acc.buf_write_handles.clear();
+                                                }
+                                            }
+                                        } else {
+                                            acc.buf_write_handles_overflow = true;
+                                            acc.buf_write_handles.clear();
+                                        }
                                     } else {
                                         acc.buf_reads.push(range);
                                     }

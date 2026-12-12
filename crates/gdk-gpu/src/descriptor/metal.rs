@@ -211,6 +211,7 @@ const WRAP_CHUNK_SHIFT: usize = 10;
 #[derive(Default)]
 struct SlotMeta {
     wrap_id: u64,
+    buf_handle: u64,
     null_view: u64,
     missed_va: u64,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
@@ -250,6 +251,7 @@ struct CachedMetalView {
     stride_val: u32,
     null_view: u64,
     tex_root: u64,
+    buf_handle: u64,
     wrap_id: u64,
     owner: Option<Weak<crate::metal::texture::MetalTexture>>,
     texture: Option<Weak<crate::metal::texture::MetalTexture>>,
@@ -266,6 +268,7 @@ struct ResolvedCachedView {
     stride_val: u32,
     null_view: u64,
     tex_root: u64,
+    buf_handle: u64,
     wrap_id: u64,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
@@ -450,6 +453,7 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
         stride_val: cached.stride_val,
         null_view: cached.null_view,
         tex_root: cached.tex_root,
+        buf_handle: cached.buf_handle,
         wrap_id: cached.wrap_id,
         texture,
         depth,
@@ -577,6 +581,9 @@ pub(crate) struct MetalHeap {
     slot_nulls: Box<[AtomicU64]>,
     /// Canonical root `MetalTexture::handle` for texture views in each slot (0 if none).
     slot_tex_root: Box<[AtomicU64]>,
+    /// Underlying Metal buffer `Handle` and title VA for non-typed buffer views in each slot (0 if none).
+    slot_buf_handle: Box<[AtomicU64]>,
+    slot_buf_va: Box<[AtomicU64]>,
     /// Per-chunk 8-entry lock-free cache of `wrap_id`s already registered in
     /// [`USES`] for `(self, chunk)` (`Release`-stored only after `USES` insert).
     chunk_seen: Box<[[AtomicU64; 8]]>,
@@ -680,6 +687,8 @@ impl MetalHeap {
             slot_wraps,
             slot_nulls,
             slot_tex_root: (0..count as usize).map(|_| AtomicU64::new(0)).collect(),
+            slot_buf_handle: (0..count as usize).map(|_| AtomicU64::new(0)).collect(),
+            slot_buf_va: (0..count as usize).map(|_| AtomicU64::new(0)).collect(),
             chunk_seen,
             slot_locks: (0..SLOT_LOCKS).map(|_| CachePadded::new(Mutex::new(HashMap::default()))).collect(),
             tex_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
@@ -768,20 +777,22 @@ impl MetalHeap {
         self.handle
     }
 
-    /// Lock-free resource identity for slot `index`: returns `(gpu_va, buf_bytes, tex_root)`.
-    /// Used by the compute barrier wave planner to detect buffer/texture hazards.
+    /// Lock-free resource identity for slot `index`: returns `(gpu_va, buf_bytes, tex_root, buf_handle, buf_va)`.
+    /// Used by the compute barrier wave planner to detect buffer/texture hazards and narrow barriers.
     #[inline]
-    pub(crate) fn slot_resource(&self, index: u32) -> (u64, u64, u64) {
+    pub(crate) fn slot_resource(&self, index: u32) -> (u64, u64, u64, u64, u64) {
         let idx = index as usize;
         if idx >= self.count as usize {
-            return (0, 0, 0);
+            return (0, 0, 0, 0, 0);
         }
         let tex_root = self.slot_tex_root[idx].load(Ordering::Relaxed);
+        let buf_handle = self.slot_buf_handle[idx].load(Ordering::Relaxed);
+        let buf_va = self.slot_buf_va[idx].load(Ordering::Relaxed);
         // SAFETY: `entries` holds `count` valid 24-byte `Entry` records for the lifetime of `self`.
         let e = unsafe { self.entries.add(idx).read_volatile() };
         let buf_size = e.metadata & 0xffff_ffff;
         let tex = if tex_root != 0 { tex_root } else if e.gpu == 0 { e.view } else { 0 };
-        (e.gpu, buf_size, tex)
+        (e.gpu, buf_size, tex, buf_handle, buf_va)
     }
 
     /// Number of descriptor slots in this heap twin.
@@ -1391,7 +1402,7 @@ impl MetalHeap {
                         crate::metal::memory::use_cached_inline_place(hit.place, hit.va, hit.size);
                         let (d, n) = self.store_inline_buffer_in_stripe(
                             &mut stripe, idx, key, hit.va, hit.size, hit.unordered, hit.entry,
-                            hit.place.wrap_id, hit.entry.view, 0, hit.words, hit.stride,
+                            hit.place.wrap_id, hit.place.handle, hit.entry.view, 0, hit.words, hit.stride,
                             epoch_before, &mut last_chunk_wrap, Some(&mut stripe_late),
                         );
                         if let Some(d) = d {
@@ -1631,6 +1642,8 @@ impl MetalHeap {
         self.set_rtas_slot(index, 0);
         self.set_uav_buf_slot(index, None);
         self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
+        self.slot_buf_handle[idx_u].store(0, Ordering::Relaxed);
+        self.slot_buf_va[idx_u].store(0, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(0, Ordering::Relaxed);
         self.set_maybe_batched(index, unwritten_entry, false, old_tex.as_ref(), None, late_batch);
@@ -1673,7 +1686,7 @@ impl MetalHeap {
         Option<(u64, u32)>,
     ) {
         pages::name_holding(va, size);
-        let (entry, wrap_id, null_view, missed_va) = match crate::metal::memory::translate_checked(va, size) {
+        let (entry, wrap_id, buf_handle, null_view, missed_va) = match crate::metal::memory::translate_checked(va, size) {
             Some((p, single)) => {
                 // Do not cache partial mappings, multi-wrap spans or stand-ins.
                 let complete = (p.left as u64) >= size;
@@ -1686,17 +1699,18 @@ impl MetalHeap {
                     };
                     INLINE_BUFFER_CACHE.with(|cache| cache.borrow_mut()[inline_buffer_cache_index(key)] = Some(hit));
                 }
-                (entry, p.wrap_id, stand, wait)
+                (entry, p.wrap_id, p.handle, stand, wait)
             }
             None => (
                 Entry { gpu: 0, view: stand, metadata: 0 },
+                0,
                 0,
                 if null_view_always_stand { stand } else { 0 },
                 va,
             ),
         };
         self.store_inline_buffer_in_stripe(
-            stripe, index, key, va, size, unordered, entry, wrap_id, null_view,
+            stripe, index, key, va, size, unordered, entry, wrap_id, buf_handle, null_view,
             missed_va, words, stride_val, epoch_before, last_chunk_wrap, late_batch,
         )
     }
@@ -1712,6 +1726,7 @@ impl MetalHeap {
         unordered: bool,
         entry: Entry,
         wrap_id: u64,
+        buf_handle: u64,
         null_view: u64,
         missed_va: u64,
         words: [u32; 4],
@@ -1751,6 +1766,8 @@ impl MetalHeap {
         self.set_rtas_slot(index, 0);
         self.set_uav_buf_slot(index, (unordered && va != 0 && size != 0).then_some((va, size)));
         self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
+        self.slot_buf_handle[idx_u].store(buf_handle, Ordering::Relaxed);
+        self.slot_buf_va[idx_u].store(if buf_handle != 0 { va } else { 0 }, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id, Ordering::Release);
         let chunk = index >> WRAP_CHUNK_SHIFT;
@@ -1820,6 +1837,8 @@ impl MetalHeap {
         self.slot_nulls[idx_u].store(hit.null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(hit.wrap_id, Ordering::Release);
         self.slot_tex_root[idx_u].store(hit.tex_root, Ordering::Relaxed);
+        self.slot_buf_handle[idx_u].store(hit.buf_handle, Ordering::Relaxed);
+        self.slot_buf_va[idx_u].store(hit.buf_uav.map_or(0, |(va, _)| va), Ordering::Relaxed);
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = (hit.wrap_id != 0 && !self.chunk_has_wrap(chunk, hit.wrap_id)).then_some((hit.wrap_id, chunk));
         let mut late = false;
@@ -1943,6 +1962,7 @@ impl MetalHeap {
                 stride_val,
                 null_view,
                 tex_root: meta.cache_owner.as_ref().map_or(0, |t| t.handle),
+                buf_handle: meta.buf_handle,
                 wrap_id,
                 owner: meta.cache_owner.as_ref().map(Arc::downgrade),
                 texture: new_tex.as_ref().map(Arc::downgrade),
@@ -1970,6 +1990,8 @@ impl MetalHeap {
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id, Ordering::Release);
         self.slot_tex_root[idx_u].store(meta.cache_owner.as_ref().map_or(0, |t| t.handle), Ordering::Relaxed);
+        self.slot_buf_handle[idx_u].store(meta.buf_handle, Ordering::Relaxed);
+        self.slot_buf_va[idx_u].store(meta.buf_uav.map_or(0, |(va, _)| va), Ordering::Relaxed);
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = (wrap_id != 0 && !self.chunk_has_wrap(chunk, wrap_id)).then_some((wrap_id, chunk));
         let mut late = false;
@@ -2363,6 +2385,8 @@ fn forget_uses(wrap_id: u64) -> Vec<Arc<TypedView>> {
         for slot in first..last {
             if h.slot_wraps[slot].load(Ordering::Acquire) == wrap_id {
                 h.slot_wraps[slot].store(0, Ordering::Release);
+                h.slot_buf_handle[slot].store(0, Ordering::Relaxed);
+                h.slot_buf_va[slot].store(0, Ordering::Relaxed);
                 h.keys[slot].store(FORGOTTEN_KEY, Ordering::Release);
                 if let Some(tv) = h.take_typed_slot(slot as u32) {
                     dropped.push(tv);
@@ -3431,6 +3455,9 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
     let entry = match place {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
+            if typed.is_none() {
+                meta.buf_handle = p.handle;
+            }
             if typed.is_none() && (p.left as u64) < size {
                 // Cut short: re-mirror this slot when the rest arrives.
                 meta.missed_va = cut_waits_on(at + offset, size);
@@ -4391,6 +4418,7 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
     match crate::metal::memory::translate(address, size) {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
+            meta.buf_handle = p.handle;
             meta.null_view = view;
             if (p.left as u64) < size {
                 // Cut short: re-mirror this slot when the rest arrives.
@@ -4618,6 +4646,7 @@ mod tests {
             typed_view: None,
             buf_uav: None,
             tex_root: 0,
+            buf_handle: 0,
             wrap_id: 0,
             fmip: None,
         };
@@ -4660,6 +4689,7 @@ mod tests {
             typed_view: None,
             buf_uav: None,
             tex_root: 0,
+            buf_handle: 0,
             wrap_id: wid,
             fmip: None,
         };

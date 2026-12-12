@@ -204,7 +204,7 @@ static NTSTATUS submit(void *p)
         u64 st_icb_slots = 0, st_icb_batches = 0, st_mesh_calls = 0, st_mesh_single = 0;
         u64 st_bc = 0, st_bc_imp = 0, st_bc_narrow = 0, st_bc_res = 0, st_bc_skip = 0, st_br = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0, st_rcom_ns = 0, st_r_ns = 0, st_rw_ns = 0, st_rr_ns = 0, st_extra_cbs = 0;
         u64 pass_w = 0, pass_h = 0;
-        int depth_scratch_dirty = 0, cb_encoded = 0;
+        int depth_scratch_dirty = 0, cb_encoded = 0, cb_wrote_buf_since_cut = 0;
         static int res_barrier = -1;
         if (res_barrier < 0) {
             const char *v = getenv("MACBOX_METAL_RES_BARRIER");
@@ -459,6 +459,7 @@ static NTSTATUS submit(void *p)
             } \
             commands = nil; \
             cb_encoded = 0; \
+            cb_wrote_buf_since_cut = 0; \
             cb_fence_armed = 0; \
             rfence_armed = 0; \
             render_barrier_pending = 0; \
@@ -480,6 +481,7 @@ static NTSTATUS submit(void *p)
             commands = new_command_buffer(target_queue, 0, err_info ? [NSString stringWithFormat:@"submit#%llu:post-mfx", (unsigned long long)(last_serial + 1)] : nil); \
             WAIT_FOR_MFX_DEPS(commands); \
             cb_encoded = 0; \
+            cb_wrote_buf_since_cut = 0; \
             cb_fence_armed = 0; \
             rfence_armed = 0; \
             render_barrier_pending = 0; \
@@ -684,7 +686,7 @@ static NTSTATUS submit(void *p)
                     // commit the producer on this queue before encoding the indirect fetch.
                     // Only after an indirect-argument barrier: a run of indirect
                     // dispatches behind one barrier commits once, not once each.
-                    if (indirect_compute_cut && ind_cut_barrier && cb_encoded && o[1]) {
+                    if (indirect_compute_cut && ind_cut_barrier && cb_wrote_buf_since_cut && cb_encoded && o[1]) {
                         ind_cut_barrier = 0;
                         FLUSH_PRE_MFX();
                         // No event waits here (unlike after MetalFX): those drain the GPU on
@@ -693,6 +695,7 @@ static NTSTATUS submit(void *p)
                         // next encoder's work after theirs.
                         commands = new_command_buffer(target_queue, 0, err_info ? [NSString stringWithFormat:@"submit#%llu:indirect", (unsigned long long)(last_serial + 1)] : nil);
                         cb_encoded = 0;
+                        cb_wrote_buf_since_cut = 0;
                         cb_fence_armed = 1;
                         rfence_armed = 1;
                     }
@@ -746,11 +749,12 @@ static NTSTATUS submit(void *p)
                                       | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0)
                                       | ((header & K_DISPATCH_WRITE_TYPED) ? 5 : 0);
                             compute_dirty |= wmask;
-                            if (wmask & 1) buf_wrote_since_tex_bar = 1;
+                            if (wmask & 1) { buf_wrote_since_tex_bar = 1; cb_wrote_buf_since_cut = 1; }
                             if (wmask) compute_wrote_since_enc = 1;
                         } else {
                             compute_dirty = 7;
                             buf_wrote_since_tex_bar = 1;
+                            cb_wrote_buf_since_cut = 1;
                             compute_wrote_since_enc = 1;
                         }
                         break;
@@ -886,11 +890,12 @@ static NTSTATUS submit(void *p)
                                   | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0)
                                   | ((header & K_DISPATCH_WRITE_TYPED) ? 5 : 0);
                         compute_dirty |= wmask;
-                        if (wmask & 1) buf_wrote_since_tex_bar = 1;
+                        if (wmask & 1) { buf_wrote_since_tex_bar = 1; cb_wrote_buf_since_cut = 1; }
                         if (wmask) compute_wrote_since_enc = 1;
                     } else {
                         compute_dirty = 7;
                         buf_wrote_since_tex_bar = 1;
+                        cb_wrote_buf_since_cut = 1;
                         compute_wrote_since_enc = 1;
                     }
                     break;
@@ -1058,16 +1063,17 @@ static NTSTATUS submit(void *p)
                               | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0)
                               | ((header & K_DISPATCH_WRITE_TYPED) ? 5 : 0);
                     compute_dirty |= wmask;
-                    if (wmask & 1) buf_wrote_since_tex_bar = 1;
+                    if (wmask & 1) { buf_wrote_since_tex_bar = 1; cb_wrote_buf_since_cut = 1; }
                     if (wmask) compute_wrote_since_enc = 1;
                 } else {
                     compute_dirty = 7;
                     buf_wrote_since_tex_bar = 1;
+                    cb_wrote_buf_since_cut = 1;
                     compute_wrote_since_enc = 1;
                 }
                 break;
             case K_BARRIER: {
-                if (!(header & K_BARRIER_NO_IND)) ind_cut_barrier = 1;
+                if (!(header & K_BARRIER_NO_IND) && cb_wrote_buf_since_cut) ind_cut_barrier = 1;
                 if (compute && compute_dirty) {
                     u64 covered = compute_fence_run(w + at, a->words - at, direct_ind_c,
                         compute_wrote_since_enc, ind_c_saw_barrier, clamped_at || rect_offs);
@@ -1216,7 +1222,10 @@ static NTSTATUS submit(void *p)
                                         batch_scope |= nwanted;
                                     }
                                 }
-                                if (!(nh & K_BARRIER_NO_IND)) { ind_c_saw_barrier = 1; ind_cut_barrier = 1; }
+                                if (!(nh & K_BARRIER_NO_IND)) {
+                                    ind_c_saw_barrier = 1;
+                                    if (cb_wrote_buf_since_cut) ind_cut_barrier = 1;
+                                }
                                 if (rfence_armed && !(nh & (K_BARRIER_NO_RENDER | K_BARRIER_RENDER_FRAG_ONLY)))
                                     render_barrier_pending = 1;
                                 len += nl;
@@ -1265,6 +1274,7 @@ static NTSTATUS submit(void *p)
             }
             case K_COPY:
                 if (len != 6) { ok = 0; break; }
+                cb_wrote_buf_since_cut = 1;
                 // Keep up to 1 MiB of 4-byte-aligned non-overlapping buffer copies inside an
                 // active compute encoder to avoid COMPUTE -> BLIT -> COMPUTE fence drains.
                 if (compute && metal_inline_copy_fill_aligned(o[4], o[1] | o[3])
@@ -1314,6 +1324,7 @@ static NTSTATUS submit(void *p)
                 break;
             case K_FILL:
                 if (len != 5) { ok = 0; break; }
+                cb_wrote_buf_since_cut = 1;
                 // Keep up to 1 MiB of 4-byte-aligned buffer fills inside an active compute encoder.
                 if (compute && metal_inline_copy_fill_aligned(o[2], o[1])) {
                     __unsafe_unretained id<MTLComputePipelineState> fp = clear_uav_pipeline(12);
@@ -1790,6 +1801,7 @@ static NTSTATUS submit(void *p)
                 }
                 st_renc++;
                 cb_encoded = 1;
+                cb_wrote_buf_since_cut = 1;
                 RESET_RENDER_CACHE();
                 if (cb_fence_armed) [render waitForFence:fence beforeStages:ALL_RENDER];
                 if (rfence_armed) {
@@ -2032,6 +2044,7 @@ static NTSTATUS submit(void *p)
                 break;
             case K_DOWNLOAD:
                 if (len != 14) { ok = 0; break; }
+                cb_wrote_buf_since_cut = 1;
                 BLIT
                 GPROF_TAG(2);
                 [blit copyFromTexture:OBJ(o[0]) sourceSlice:o[2] sourceLevel:o[1] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
@@ -3227,6 +3240,7 @@ static NTSTATUS submit(void *p)
                 };
                 if (mode == 0) {
                     if (!ca.w) break;
+                    cb_wrote_buf_since_cut = 1;
                     ERR_AUX_COMPUTE("aux:clear-uav-buf");
                     COMPUTE
                     __unsafe_unretained id<MTLResource> r = OBJ(o[1]);
@@ -3470,6 +3484,7 @@ static NTSTATUS submit(void *p)
                 render_barrier_pending = 0;
                 st_renc++;
                 cb_encoded = 1;
+                cb_wrote_buf_since_cut = 1;
                 if (blit_src) {
                     NSUInteger cw = sw < dw ? sw : dw, ch = sh < dh ? sh : dh;
                     BLIT

@@ -424,6 +424,7 @@ fn pump(s: &mut State) -> u32 {
         let mut o = Owed::default();
         let mut any_commands = false;
         let mut pending_barrier = false;
+        let mut prev_wrote_buf = false;
         // Hold `BUILDING.read` across `move_epoch` / address resolution AND
         // `enqueue_submit` so any concurrent `unwrap_deferred` (which takes
         // `BUILDING.write` before sampling `pending_token`) is guaranteed to
@@ -434,7 +435,8 @@ fn pump(s: &mut State) -> u32 {
             o.writes.extend_from_slice(&segment.after);
             let has_commands = !segment.stream.is_empty();
             if step_barrier(any_commands, &mut pending_barrier, need_barrier, has_commands) {
-                batch_words.push(JOIN_BARRIER);
+                batch_words.push(if prev_wrote_buf { JOIN_BARRIER } else { JOIN_BARRIER_NO_IND });
+                prev_wrote_buf = false;
             }
             if has_commands {
                 // Depth/stencil textures with compute-writable twins and dirty
@@ -535,12 +537,15 @@ fn pump(s: &mut State) -> u32 {
                     segment.stream.append_for_frame(segment.stream.words(), &mut batch_words, || segment.cadence_frame);
                 }
                 if segment.shadow_dirty_all {
+                    prev_wrote_buf = true;
                     crate::descriptor::metal::mark_shadows_dirty_all_except(&segment.shadows_synced_clean);
                 } else {
                     if segment.shadow_dirty_uav {
+                        prev_wrote_buf = true;
                         crate::descriptor::metal::mark_shadows_dirty_uav_except(&segment.shadows_synced_clean);
                     }
                     if !segment.shadow_dirty_ranges.is_empty() {
+                        prev_wrote_buf = true;
                         crate::descriptor::metal::mark_shadows_dirty_ranges_except(
                             &segment.shadow_dirty_ranges,
                             &segment.shadows_synced_clean,
@@ -969,6 +974,7 @@ fn log_submit_failure(words: &[u64], is_compute: bool, uploads: bool, fail: supe
 // These implicit boundaries order compute and indirect argument work.
 // Actual resource transitions carry their own render synchronization.
 const JOIN_BARRIER: u64 = super::Stream::BARRIER_WORD | super::Stream::BARRIER_NO_RENDER_BIT;
+const JOIN_BARRIER_NO_IND: u64 = JOIN_BARRIER | super::Stream::BARRIER_NO_INDIRECT_BIT;
 const MAX_MERGED_WORDS: usize = 256_000;
 const SUBMIT_GAP_WAIT: Duration = Duration::from_micros(1_200);
 const SUBMIT_WAIT_CAP: Duration = Duration::from_millis(3);
