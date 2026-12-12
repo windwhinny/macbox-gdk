@@ -64,6 +64,7 @@ cat <<'OBJC'
 #include <dlfcn.h>
 #include <errno.h>
 #include <math.h>
+#include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdlib.h>
@@ -2274,7 +2275,7 @@ static NSString *const PRESENT_SOURCE = @
     "    uint sys_start, pad0, pad1, pad2;\n"
     "    uchar chars[144];\n"
     "};\n"
-    "constant uchar kHudGlyphs[42][7] = {\n"
+    "constant uchar kHudGlyphs[44][7] = {\n"
     "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
     "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
     "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
@@ -2317,6 +2318,8 @@ static NSString *const PRESENT_SOURCE = @
     "    {0x02,0x04,0x08,0x08,0x08,0x04,0x02},\n" // 39: (
     "    {0x08,0x04,0x02,0x02,0x02,0x04,0x08},\n" // 40: )
     "    {0x11,0x11,0x0A,0x04,0x04,0x04,0x04},\n" // 41: Y
+    "    {0x11,0x11,0x11,0x1F,0x11,0x11,0x11},\n" // 42: H
+    "    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F},\n" // 43: E
     "};\n"
     "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out) {\n"
     "    if (gp.x < 0 || gp.y < 0) return false;\n"
@@ -2334,7 +2337,7 @@ static NSString *const PRESENT_SOURCE = @
     "    uint gx = uint(gp.x) % 6u;\n"
     "    if (ci >= cnt || gx >= 5u) return false;\n"
     "    uchar g = h.chars[row * 48u + ci];\n"
-    "    if (g >= 42u) return false;\n"
+    "    if (g >= 44u) return false;\n"
     "    row_out = row;\n"
     "    ci_out = ci;\n"
     "    return ((kHudGlyphs[g][ry] >> (4u - gx)) & 1u) != 0u;\n"
@@ -2474,6 +2477,8 @@ static uint8_t hud_char_code(char ch)
     case '(': return 39;
     case ')': return 40;
     case 'Y': return 41;
+    case 'H': return 42;
+    case 'E': return 43;
     default:  return 11;
     }
 }
@@ -2485,6 +2490,10 @@ static _Atomic int hud_cpu_pct = -1;
 static _Atomic int hud_gpu_pct = -1;
 static _Atomic int hud_ram_mb = -1;
 static _Atomic int hud_sys_pct = -1;
+// The system's thermal pressure level, as `powermetrics` shows it: 0 nominal,
+// 1 moderate, 2 heavy, 3 trapping, 4 sleeping. From heavy on macOS lowers the
+// GPU clock. NSProcessInfo.thermalState is coarser: it stays "fair" at heavy.
+static _Atomic int hud_thermal = -1;
 static _Atomic int hud_sys_inflight;
 static _Atomic u64 hud_sys_last_ns;
 
@@ -2503,6 +2512,14 @@ static void hud_maybe_refresh_sys_metrics(u64 now)
         sys_q = dispatch_queue_create("macbox.hud.sys", attr);
     });
     dispatch_async(sys_q, ^{
+        static int thermal_token = -1;
+        if (thermal_token < 0 && notify_register_check("com.apple.system.thermalpressurelevel", &thermal_token) != NOTIFY_STATUS_OK)
+            thermal_token = -2;
+        uint64_t level = 0;
+        if (thermal_token >= 0 && notify_get_state(thermal_token, &level) == NOTIFY_STATUS_OK)
+            atomic_store_explicit(&hud_thermal, (int)level, memory_order_relaxed);
+        else
+            atomic_store_explicit(&hud_thermal, (int)[NSProcessInfo processInfo].thermalState, memory_order_relaxed);
         static mach_port_t host_port = MACH_PORT_NULL;
         static int have_cpu = 0;
         static u64 prev_active = 0, prev_total = 0;
@@ -2686,6 +2703,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     int gpu = atomic_load_explicit(&hud_gpu_pct, memory_order_relaxed);
     int ram_mb = atomic_load_explicit(&hud_ram_mb, memory_order_relaxed);
     int sys_pct = atomic_load_explicit(&hud_sys_pct, memory_order_relaxed);
+    int thermal = atomic_load_explicit(&hud_thermal, memory_order_relaxed);
 
     char row0[52], row1[64];
     const int hud_mode = atomic_load_explicit(&fps_hud_mode, memory_order_relaxed);
@@ -2718,6 +2736,10 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         } else {
             snprintf(row0, sizeof(row0), "-- FPS | --.- ms");
         }
+    }
+    if (!mini && thermal >= 0) {
+        size_t l0 = strlen(row0);
+        snprintf(row0 + l0, sizeof(row0) - l0, " | HEAT %d", thermal > 9 ? 9 : thermal);
     }
 
     if (gpu >= 0 && ram_mb >= 0) {
