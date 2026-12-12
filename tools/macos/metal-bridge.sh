@@ -1361,7 +1361,7 @@ static void unmake_resident(id<MTLAllocation> allocation)
     } else if (residency_wraps && [residency_wraps containsAllocation:allocation]) {
         [residency_wraps removeAllocation:allocation];
         residency_wraps_removed++;
-    } else if (residency) {
+    } else if (residency && [residency containsAllocation:allocation]) {
         [residency removeAllocation:allocation];
         residency_removed++;
     }
@@ -1386,7 +1386,7 @@ static void unmake_resident_wrap(id<MTLAllocation> allocation)
     if (residency_recent && [residency_recent containsAllocation:allocation]) {
         [residency_recent removeAllocation:allocation];
         residency_recent_removed++;
-    } else if (residency_wraps) {
+    } else if (residency_wraps && [residency_wraps containsAllocation:allocation]) {
         [residency_wraps removeAllocation:allocation];
         residency_wraps_removed++;
     }
