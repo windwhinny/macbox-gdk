@@ -2311,7 +2311,7 @@ static NTSTATUS submit(void *p)
                     if (chunk_valid == 0) { pos = chunk_end; continue; }
                     int dslot = -1;
                     id<MTLBuffer> dscratch = acquire_detile_pool(
-                        detile_ring_buf, detile_ring_serial, chunk_bytes, 4ull << 20,
+                        detile_ring_buf, detile_ring_serial, detile_ring_used, chunk_bytes, 4ull << 20,
                         MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked,
                         detile_done_serial, last_serial + 1, &dslot);
                     if (!dscratch) { ok = 0; break; }
@@ -2324,7 +2324,7 @@ static NTSTATUS submit(void *p)
                     if (dp_batch) {
                         int jslot = -1;
                         djobs = acquire_detile_pool(
-                            detile_jobs_buf, detile_jobs_serial, chunk_valid * sizeof(struct detile_job), 65536ull,
+                            detile_jobs_buf, detile_jobs_serial, detile_jobs_used, chunk_valid * sizeof(struct detile_job), 65536ull,
                             MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked,
                             detile_done_serial, last_serial + 1, &jslot);
                         if (djobs) {
@@ -3994,19 +3994,43 @@ static double metal_budget_gb(void)
     return cached;
 }
 
+// What the device allocated for us beyond title memory. currentAllocatedSize
+// counts a buffer wrapping memory without a copy (title memory, physical
+// sections) at its whole length, written or not, and evicting textures
+// cannot lower it: measured against the budget, it would keep the pressure
+// on while the RAM it stands for is mostly never touched.
+static u64 metal_owned_bytes(void)
+{
+    if (!device) return 0;
+    u64 alloc = (u64)device.currentAllocatedSize;
+    u64 wrapped = atomic_load(&res_wrap_bytes) + atomic_load(&res_od_bytes);
+    return alloc > wrapped ? alloc - wrapped : 0;
+}
+
+// The RAM macOS charges the process for: the written pages of title memory
+// and every GPU allocation, which the owned bytes above leave out in part.
+static u64 phys_footprint_bytes(void)
+{
+    task_vm_info_data_t vm;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n) != KERN_SUCCESS) return 0;
+    return (u64)vm.phys_footprint;
+}
+
+// Kept in step with `under_memory_pressure` (`metal/texture.rs`).
 static int metal_over_budget(void)
 {
     if (!device) return 0;
     double b = metal_budget_gb();
     if (b < 0.0) return 0;
-    u64 alloc = (u64)device.currentAllocatedSize;
-    if (b > 0.0) return (double)alloc >= b * 1073741824.0;
+    u64 owned = metal_owned_bytes();
+    if (b > 0.0) return (double)owned >= b * 1073741824.0;
     u64 ws = (u64)device.recommendedMaxWorkingSetSize;
     if (ws == 0) return 0;
     u64 cap = (ws * 7) / 10;
     const u64 max_def = 24ull << 30;
     if (cap > max_def) cap = max_def;
-    return alloc >= cap;
+    return owned >= cap || phys_footprint_bytes() >= ws;
 }
 
 static void prune_empty_tex_heaps(void)
@@ -4410,12 +4434,13 @@ static NTSTATUS make_buffer(void *p)
                 munmap(mem, len);
                 return 0;
             }
+            b.label = ON_DEMAND_LABEL;
             if (!no_resident) {
                 make_resident(b);
                 commit_residency_added_now();
             }
-            atomic_fetch_add(&res_sbuf_cnt, 1);
-            atomic_fetch_add(&res_sbuf_bytes, (u64)b.allocatedSize);
+            atomic_fetch_add(&res_od_cnt, 1);
+            atomic_fetch_add(&res_od_bytes, (u64)b.allocatedSize);
             a->handle = hand_out(b);
             a->gpu = b.gpuAddress;
             a->cpu = (u64)(uintptr_t)b.contents;
@@ -5769,7 +5794,8 @@ static NTSTATUS watch_op(void *p)
 // preventing macOS VM compression and swap while enforcing a hard wired-RAM
 // headroom cap so the host OS always retains breathing room.
 // op: 0 = lock [va, va + len), 1 = unlock [va, va + len), 2 = query stats,
-// 3 = the device's allocated size, 4 = the process's physical footprint.
+// 3 = the device's allocated size, 4 = the process's physical footprint,
+// 5 = the bytes the memory budget measures (`metal_owned_bytes`) and the footprint.
 struct mlock_op_args { u64 op, va, len, ok, locked_bytes, budget_bytes; };
 
 static u64 mlock_total_wire_cap(void)
@@ -5828,10 +5854,13 @@ static NTSTATUS mlock_op(void *p)
         return 0;
     }
     if (a->op == 4) {
-        task_vm_info_data_t vm;
-        mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
-        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n) != KERN_SUCCESS) return 0;
-        a->budget_bytes = (u64)vm.phys_footprint;
+        a->budget_bytes = phys_footprint_bytes();
+        a->ok = a->budget_bytes != 0;
+        return 0;
+    }
+    if (a->op == 5) {
+        a->budget_bytes = metal_owned_bytes();
+        a->locked_bytes = phys_footprint_bytes();
         a->ok = 1;
         return 0;
     }

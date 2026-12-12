@@ -375,15 +375,32 @@ fn pressure_threshold_bytes(ws: u64, env: BudgetEnv) -> Option<u64> {
     }
 }
 
-/// True when real Metal device allocations reach the configured memory budget
-/// (`MACBOX_METAL_BUDGET_GB`, or `min(70% working_set, 24 GiB)` when unset;
-/// `off`/`0` disables). Falls back to wrapped + cached textures when
-/// `currentAllocatedSize` is unavailable.
+/// Whether `owned` device bytes (allocations beyond buffers wrapping memory
+/// without a copy) reach `limit`, or with no budget set, the process's
+/// physical `footprint` reaches the working set `ws`.
+///
+/// A wrap counts in `currentAllocatedSize` at its whole length, written or
+/// not, and evicting textures cannot lower it, so it stays out of `owned`;
+/// the RAM its written pages take shows in `footprint`.
+fn pressured(owned: u64, footprint: u64, limit: u64, ws: u64, env: BudgetEnv) -> bool {
+    owned >= limit || (matches!(env, BudgetEnv::Unset) && ws > 0 && footprint >= ws)
+}
+
+/// True when Metal device allocations of our own reach the configured memory
+/// budget (`MACBOX_METAL_BUDGET_GB`, or `min(70% working_set, 24 GiB)` when
+/// unset; `off`/`0` disables) or, unset, the process's footprint reaches the
+/// working set ([`pressured`]; `metal_over_budget` in the bridge is the same
+/// rule). Falls back to `currentAllocatedSize`, then to wrapped + cached
+/// textures, with an older bridge.
 pub(crate) fn under_memory_pressure() -> bool {
     let ws = super::working_set();
-    let Some(limit) = pressure_threshold_bytes(ws, budget_env()) else {
+    let env = budget_env();
+    let Some(limit) = pressure_threshold_bytes(ws, env) else {
         return false;
     };
+    if let Some((owned, footprint)) = super::metal().and_then(|m| m.pressure_bytes()) {
+        return pressured(owned, footprint, limit, ws, env);
+    }
     let alloc = super::metal().map_or(0, |m| m.current_allocated_bytes());
     if alloc > 0 {
         return alloc >= limit;
@@ -560,11 +577,14 @@ pub(crate) fn evict_unused(frame: u64) {
             }
         }
         TOTAL_TEX_BYTES.store(lb.saturating_add(ub).saturating_add(tb), Ordering::Relaxed);
-        let alloc_b = super::metal().map_or(0, |m| m.current_allocated_bytes());
-        let pressure = match pressure_threshold_bytes(ws, budget_env()) {
-            None => false,
-            Some(limit) if alloc_b > 0 => alloc_b >= limit,
-            Some(limit) => {
+        let env = budget_env();
+        let measured = super::metal().and_then(|m| m.pressure_bytes());
+        let alloc_b = if measured.is_some() { 0 } else { super::metal().map_or(0, |m| m.current_allocated_bytes()) };
+        let pressure = match (pressure_threshold_bytes(ws, env), measured) {
+            (None, _) => false,
+            (Some(limit), Some((owned, footprint))) => pressured(owned, footprint, limit, ws, env),
+            (Some(limit), None) if alloc_b > 0 => alloc_b >= limit,
+            (Some(limit), None) => {
                 let pressure_pct = if mid_mem { 45 } else { 50 };
                 let fallback_limit = if ws > 0 { limit.min(ws.saturating_mul(pressure_pct) / 100) } else { limit };
                 wrapped_b.saturating_add(lb).saturating_add(ub).saturating_add(tb) >= fallback_limit
@@ -5877,6 +5897,23 @@ mod tests {
         assert_eq!(pressure_threshold_bytes(52 << 30, BudgetEnv::Bytes(20 << 30)), Some(20 << 30));
         assert_eq!(pressure_threshold_bytes(0, BudgetEnv::Bytes(18 << 30)), Some(18 << 30));
         assert_eq!(pressure_threshold_bytes(52 << 30, BudgetEnv::Disabled), None);
+    }
+
+    #[test]
+    fn wrapped_memory_alone_is_no_pressure_but_the_footprint_is() {
+        const GIB: u64 = 1 << 30;
+        let ws = 16 * GIB;
+        let limit = pressure_threshold_bytes(ws, BudgetEnv::Unset).expect("a limit");
+        // Our own allocations at the limit are pressure, below it not.
+        assert!(pressured(limit, 4 * GIB, limit, ws, BudgetEnv::Unset));
+        assert!(!pressured(limit - 1, 4 * GIB, limit, ws, BudgetEnv::Unset));
+        // RAM the process takes at the working set is, whatever owns it.
+        assert!(pressured(GIB, ws, limit, ws, BudgetEnv::Unset));
+        // A set budget measures our own allocations alone.
+        assert!(!pressured(GIB, 2 * ws, 8 * GIB, ws, BudgetEnv::Bytes(8 * GIB)));
+        assert!(pressured(8 * GIB, GIB, 8 * GIB, ws, BudgetEnv::Bytes(8 * GIB)));
+        // An unknown working set leaves the footprint out.
+        assert!(!pressured(GIB, 64 * GIB, limit, 0, BudgetEnv::Unset));
     }
 
     #[test]

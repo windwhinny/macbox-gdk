@@ -63,8 +63,14 @@ pub(crate) struct Wrap {
     /// True if this wrap owns `handle` and must bury it on unwrap; false for
     /// views/virtual spans sharing a `PhysicalHeap` backing buffer.
     pub(crate) owned: bool,
-    /// True once `translate` or `span` handed out this wrap to GPU work.
+    /// True once `translate` or `span` handed out this wrap to GPU work
+    /// other than a texture upload's detile, which only reads it once into
+    /// a texture of ours: memory only detiled from stays evictable
+    /// ([`evict_cold_unexposed_wraps`]).
     pub(crate) touched: AtomicBool,
+    /// True once a texture upload's detile was handed this wrap: its memory
+    /// may be read by GPU work in flight, which its release waits for.
+    pub(crate) detiled: AtomicBool,
     /// Serializes first-use residency and page-table registration for lazy wraps.
     promotion: Option<Once>,
     /// Frame when this wrap or span was last returned to GPU work (for cold span eviction).
@@ -678,9 +684,18 @@ pub(crate) fn promote_lazy_phys_handle(handle: Handle) {
 }
 
 fn place_in(start: usize, w: &Wrap, va: usize) -> Place {
+    place_in_as(start, w, va, true)
+}
+
+/// [`place_in`], marking the wrap touched only for a `view` (not a detile).
+fn place_in_as(start: usize, w: &Wrap, va: usize, view: bool) -> Place {
     let offset = va - start;
-    if !w.touched.load(Ordering::Relaxed) {
-        w.touched.store(true, Ordering::Release);
+    if view {
+        if !w.touched.load(Ordering::Relaxed) {
+            w.touched.store(true, Ordering::Release);
+        }
+    } else if !w.detiled.load(Ordering::Relaxed) {
+        w.detiled.store(true, Ordering::Release);
     }
     if !w.owned {
         promote_lazy_slice(start, w);
@@ -711,6 +726,12 @@ fn place_in(start: usize, w: &Wrap, va: usize) -> Place {
 fn find(table: &WrapsTable, va: usize) -> Option<Place> {
     let (start, w) = table.find_wrap(va)?;
     Some(place_in(start, w, va))
+}
+
+/// [`find`] for a texture upload's detile, leaving the wrap untouched.
+fn find_for_detile(table: &WrapsTable, va: usize) -> Option<Place> {
+    let (start, w) = table.find_wrap(va)?;
+    Some(place_in_as(start, w, va, false))
 }
 
 /// Returns the exclusive end address of the live wrap containing `at`, if any.
@@ -1007,6 +1028,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
                 wrap_id: next_wrap_id(),
                 owned: false,
                 touched: AtomicBool::new(true),
+                detiled: AtomicBool::new(false),
                 promotion: None,
                 last_used: AtomicU64::new(now),
             },
@@ -1036,6 +1058,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
                 wrap_id: next_wrap_id(),
                 owned: true,
                 touched: AtomicBool::new(true),
+                detiled: AtomicBool::new(false),
                 promotion: None,
                 last_used: AtomicU64::new(now),
             },
@@ -1370,7 +1393,7 @@ pub(crate) fn translate_single_wrap(va: u64, len: u64) -> Option<Place> {
         return None;
     }
     let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-    let place = find(&map, va as usize)?;
+    let place = find_for_detile(&map, va as usize)?;
     if (place.left as u64) < len || place.gpu == 0 {
         return None;
     }
@@ -1416,7 +1439,7 @@ pub(crate) fn translate_paged_wraps(va: u64, len: u64, out_pages: &mut Vec<u64>)
         let page_gpu = if cur_start <= page_va && cur_end >= hi {
             cur_gpu.wrapping_add((page_va - cur_start) as u64)
         } else {
-            let Some(place) = find(&map, page_va) else {
+            let Some(place) = find_for_detile(&map, page_va) else {
                 out_pages.clear();
                 return false;
             };
@@ -1708,6 +1731,7 @@ fn span(map: &BTreeMap<usize, Box<Wrap>>, va: usize, len: usize) -> Option<Place
                 wrap_id: next_wrap_id(),
                 owned: false,
                 touched: AtomicBool::new(true),
+                detiled: AtomicBool::new(false),
                 promotion: None,
                 last_used: AtomicU64::new(now),
             },
@@ -1737,6 +1761,7 @@ fn span(map: &BTreeMap<usize, Box<Wrap>>, va: usize, len: usize) -> Option<Place
                 wrap_id: next_wrap_id(),
                 owned: true,
                 touched: AtomicBool::new(true),
+                detiled: AtomicBool::new(false),
                 promotion: None,
                 last_used: AtomicU64::new(now),
             },
@@ -1834,6 +1859,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                     wrap_id: next_wrap_id(),
                     owned: false,
                     touched: AtomicBool::new(false),
+                    detiled: AtomicBool::new(false),
                     promotion: lazy_phys.then(Once::new),
                     last_used: AtomicU64::new(crate::frame::current()),
                 },
@@ -1884,6 +1910,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                 wrap_id: next_wrap_id(),
                 owned: false,
                 touched: AtomicBool::new(false),
+                detiled: AtomicBool::new(false),
                 promotion: lazy_phys.then(Once::new),
                 last_used: AtomicU64::new(crate::frame::current()),
             },
@@ -2211,7 +2238,9 @@ fn select_cold_unexposed_wraps(
 
 /// Unwires cold, untouched, non-lazy, unexposed owned `WRAPS` entries under
 /// memory pressure to release wired Mach VM pages without ever touching
-/// GPU-page-table-exposed wraps.
+/// GPU-page-table-exposed wraps. Untouched includes memory only texture
+/// uploads detiled from: the textures hold its contents, and a later upload
+/// that finds it unwrapped stages it instead.
 ///
 /// Unwired ranges are recorded in `DEFERRED_WRAPS` atomically under
 /// `BUILDING.write() -> WRAPS.write() -> DEFERRED_WRAPS.write()` so any later
@@ -2355,6 +2384,10 @@ fn evict_cold_unexposed_wraps(frame: u64) {
                 retired.push(w);
             }
         }
+        // A wrap only detiled from was handed to upload work, whose pins
+        // recorded it: they must see it go.
+        let removed: Vec<u64> = retired.iter().map(|w| w.wrap_id).collect();
+        note_removed_wraps(&removed);
     }
     super::pages::free_ids(&freed_ids);
     drop(views);
@@ -2436,6 +2469,7 @@ fn wrap_one_opts(at: usize, len: usize, lazy: bool) {
                             wrap_id: next_wrap_id(),
                             owned: true,
                             touched: AtomicBool::new(false),
+                            detiled: AtomicBool::new(false),
                             promotion: lazy.then(Once::new),
                             last_used: AtomicU64::new(crate::frame::current()),
                         },
@@ -2501,6 +2535,7 @@ fn wrap_one_opts(at: usize, len: usize, lazy: bool) {
                         wrap_id: next_wrap_id(),
                         owned: true,
                         touched: AtomicBool::new(false),
+                        detiled: AtomicBool::new(false),
                         promotion: lazy.then(Once::new),
                         last_used: AtomicU64::new(crate::frame::current()),
                     },
@@ -3316,8 +3351,8 @@ fn remove_intervals_in(map: &mut WrapsTable, intervals: &[(usize, usize)]) -> Re
                 exposed = was_exposed;
             }
             let views = crate::descriptor::metal::wrap_gone(w.wrap_id);
-            let touched = w.touched.load(Ordering::Acquire);
-            if touched || exposed || !views.is_empty() {
+            let used = w.touched.load(Ordering::Acquire) || w.detiled.load(Ordering::Acquire);
+            if used || exposed || !views.is_empty() {
                 removed.needs_wait = true;
                 removed_wrap_ids.push(w.wrap_id);
             }
@@ -3670,6 +3705,7 @@ mod tests {
                     wrap_id: at as u64,
                     owned: true,
                     touched: AtomicBool::new(false),
+                    detiled: AtomicBool::new(false),
                     promotion: None,
                     last_used: AtomicU64::new(0),
                 },
@@ -3727,6 +3763,47 @@ mod tests {
         assert_eq!(find(&m, 0x5_0000).map(|p| p.gpu), Some(0x7000_0000));
         assert_eq!(find(&m, 0x3_0000), None, "past the first wrap's end");
         assert_eq!(find(&m, 0x8000), None, "before every wrap");
+    }
+
+    /// A texture upload's detile leaves its wrap untouched, so memory only
+    /// detiled from stays evictable under pressure, but detiled: its release
+    /// still waits for the GPU, as a view's does. Only a wrap no GPU work
+    /// was handed goes without waiting.
+    #[test]
+    fn a_detiled_wrap_stays_untouched_but_its_release_waits_for_the_gpu() {
+        const AT: usize = 0x7e57_0000;
+        let mut m = WrapsTable::new();
+        for (i, at) in [AT, AT + 0x1_0000, AT + 0x2_0000].into_iter().enumerate() {
+            m.insert(
+                at,
+                Wrap {
+                    len: 0x1_0000,
+                    handle: 0,
+                    base_offset: 0,
+                    gpu: 0x9000_0000 + at as u64,
+                    id: Wrap::new_page_id(None),
+                    wrap_id: 0x7e57_0000_0000 + i as u64,
+                    owned: false,
+                    touched: AtomicBool::new(false),
+                    detiled: AtomicBool::new(false),
+                    promotion: None,
+                    last_used: AtomicU64::new(0),
+                },
+            );
+        }
+        let flags = |m: &WrapsTable, at: usize| {
+            let (_, w) = m.find_wrap(at).expect("a wrap");
+            (w.touched.load(Ordering::Acquire), w.detiled.load(Ordering::Acquire))
+        };
+        assert_eq!(find_for_detile(&m, AT + 0x100).map(|p| p.gpu), Some(0x9000_0000 + AT as u64 + 0x100));
+        assert_eq!(flags(&m, AT), (false, true), "detiled from, not touched");
+        assert!(find(&m, AT + 0x1_0100).is_some());
+        assert_eq!(flags(&m, AT + 0x1_0000), (true, false), "a view touches it");
+        assert_eq!(flags(&m, AT + 0x2_0000), (false, false), "nothing handed out");
+
+        assert!(!remove_in(&mut m, AT + 0x2_0000, 0x1_0000).needs_wait, "no GPU work had it");
+        assert!(remove_in(&mut m, AT, 0x1_0000).needs_wait, "an upload may still read it");
+        assert!(remove_in(&mut m, AT + 0x1_0000, 0x1_0000).needs_wait, "a view may still use it");
     }
 
     #[test]

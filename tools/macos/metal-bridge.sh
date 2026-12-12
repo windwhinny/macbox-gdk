@@ -217,12 +217,15 @@ static void gpu_error(NSError *e)
     }
 }
 static NSString *const WRAP_LABEL = @"wrap";
+static NSString *const ON_DEMAND_LABEL = @"on demand";
 static _Atomic u64 res_wrap_cnt, res_wrap_bytes;
 static _Atomic u64 res_th_cnt, res_th_bytes;
 static _Atomic u64 res_rh_cnt, res_rh_bytes;
 static _Atomic u64 res_bh_cnt, res_bh_bytes;
 static _Atomic u64 res_stex_cnt, res_stex_bytes;
 static _Atomic u64 res_sbuf_cnt, res_sbuf_bytes;
+// Buffers whose pages take RAM only once written (`make_buffer` flag 2).
+static _Atomic u64 res_od_cnt, res_od_bytes;
 // Metal IR (converted MTLLibrary + reflection) and sharded MTLBinaryArchive cache.
 // `read_archives_by_kind` is loaded once at init and never mutated, so all pipeline
 // worker threads look up cached binaries lock-free in parallel (only searching shards
@@ -1510,13 +1513,18 @@ static void commit_residency_added_now(void)
 }
 
 static void prune_empty_tex_heaps(void);
+static int metal_over_budget(void);
+
 static void maintain_residency_on_present(u64 frame)
 {
     if (gpu_dead()) return;
+    // Over the budget, removals are committed every frame: a residency set
+    // keeps what it lost allocated until it commits.
+    int pressed = metal_over_budget();
     os_unfair_lock_lock(&residency_lock);
     u64 r0 = stats_enabled() ? now_ns() : 0;
     u64 n = 0;
-    if (residency_removed >= 32 || (residency_removed > 0 && (frame & 255) == 0)) {
+    if (residency_removed >= 32 || (residency_removed > 0 && ((frame & 255) == 0 || pressed))) {
         [residency commit];
         if (residency_detach) [residency requestResidency];
         residency_added = 0;
@@ -1538,14 +1546,14 @@ static void maintain_residency_on_present(u64 frame)
             residency_recent_removed = 0;
             n += 2;
         }
-    } else if (residency_recent_removed >= 64 || (residency_recent_removed > 0 && ((frame & 63) == 0 || residency_flush_removals))) {
+    } else if (residency_recent_removed >= 64 || (residency_recent_removed > 0 && ((frame & 63) == 0 || residency_flush_removals || pressed))) {
         [residency_recent commit];
         if (residency_detach) [residency_recent requestResidency];
         residency_recent_added = 0;
         residency_recent_removed = 0;
         n++;
     }
-    if (residency_wraps_removed >= 128 || (residency_wraps_removed > 0 && ((frame & 255) == 0 || residency_flush_removals))) {
+    if (residency_wraps_removed >= 128 || (residency_wraps_removed > 0 && ((frame & 255) == 0 || residency_flush_removals || pressed))) {
         [residency_wraps commit];
         if (residency_detach) [residency_wraps requestResidency];
         residency_wraps_added = 0;
@@ -1554,7 +1562,7 @@ static void maintain_residency_on_present(u64 frame)
     }
     // Released BLAS/TLAS: the queues hold `residency_rt`, so commit removals
     // here too rather than only at the next fresh TLAS build.
-    if (residency_rt && (residency_rt_removed >= 16 || (residency_rt_removed > 0 && ((frame & 63) == 0 || residency_flush_removals)))) {
+    if (residency_rt && (residency_rt_removed >= 16 || (residency_rt_removed > 0 && ((frame & 63) == 0 || residency_flush_removals || pressed)))) {
         [residency_rt commit];
         if (residency_detach) [residency_rt requestResidency];
         residency_rt_added = 0;
@@ -5001,6 +5009,9 @@ static NTSTATUS release_handle(void *p)
                     is_wrap = 1;
                     atomic_fetch_sub(&res_wrap_cnt, 1);
                     atomic_fetch_sub(&res_wrap_bytes, sz);
+                } else if ([(id<MTLBuffer>)object label] == ON_DEMAND_LABEL) {
+                    atomic_fetch_sub(&res_od_cnt, 1);
+                    atomic_fetch_sub(&res_od_bytes, sz);
                 } else {
                     atomic_fetch_sub(&res_sbuf_cnt, 1);
                     atomic_fetch_sub(&res_sbuf_bytes, sz);
@@ -6688,14 +6699,47 @@ static struct detile_batch_meta detile_grid(uint32_t jobs, uint32_t tiles, uint3
 
 static u64 detile_ring_serial[16];
 static __strong id<MTLBuffer> detile_ring_buf[16];
+static u64 detile_ring_used[16];
 static u64 detile_jobs_serial[16];
 static __strong id<MTLBuffer> detile_jobs_buf[16];
+static u64 detile_jobs_used[16];
 
-static id<MTLBuffer> acquire_detile_pool(id<MTLBuffer> __strong *ring, u64 *ser, u64 bytes, u64 min_bytes, MTLResourceOptions opts, u64 done_serial, u64 reserve_serial, int *out_slot)
+// A pooled detile buffer the GPU is done with and no upload took for this
+// long goes: a slot grows to the largest upload it served (a whole mip of
+// a large texture) and would otherwise hold that until the process ends.
+#define DETILE_POOL_IDLE_NS (2000ull * 1000 * 1000)
+
+static void trim_detile_pool(id<MTLBuffer> __strong *ring, u64 *ser, u64 *used, u64 done_serial, int keep, u64 now)
 {
+    int trimmed = 0;
+    for (int i = 0; i < 16; i++) {
+        if (i == keep || !ring[i] || ser[i] > done_serial || now - used[i] < DETILE_POOL_IDLE_NS) continue;
+        unmake_resident(ring[i]);
+        ring[i] = nil;
+        ser[i] = 0;
+        trimmed = 1;
+    }
+    // The residency set holds what it lost until it commits, which removals
+    // alone wait hundreds of frames for. Trims are seconds apart at most.
+    if (!trimmed || gpu_dead()) return;
+    os_unfair_lock_lock(&residency_lock);
+    if (residency) {
+        [residency commit];
+        if (residency_detach) [residency requestResidency];
+        residency_added = 0;
+        residency_removed = 0;
+    }
+    os_unfair_lock_unlock(&residency_lock);
+}
+
+static id<MTLBuffer> acquire_detile_pool(id<MTLBuffer> __strong *ring, u64 *ser, u64 *used, u64 bytes, u64 min_bytes, MTLResourceOptions opts, u64 done_serial, u64 reserve_serial, int *out_slot)
+{
+    u64 now = now_ns();
     *out_slot = scratch_best_fit(ring, ser, 16, bytes, done_serial);
     if (*out_slot >= 0) {
         ser[*out_slot] = reserve_serial;
+        used[*out_slot] = now;
+        trim_detile_pool(ring, ser, used, done_serial, *out_slot, now);
         return ring[*out_slot];
     }
     u64 want = (bytes + 65535ull) & ~65535ull;
@@ -6708,10 +6752,12 @@ static id<MTLBuffer> acquire_detile_pool(id<MTLBuffer> __strong *ring, u64 *ser,
             make_resident(next);
             ring[i] = next;
             ser[i] = reserve_serial;
+            used[i] = now;
             *out_slot = i;
             break;
         }
     }
+    trim_detile_pool(ring, ser, used, done_serial, *out_slot, now);
     return next;
 }
 

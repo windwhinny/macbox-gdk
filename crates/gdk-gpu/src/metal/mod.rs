@@ -420,6 +420,16 @@ impl Metal {
         (a.ok != 0).then_some(a.budget_bytes)
     }
 
+    /// What the memory budget measures: the device's allocations beyond
+    /// buffers wrapping memory without a copy, and the process's physical
+    /// footprint. `None` from a bridge without them.
+    pub(crate) fn pressure_bytes(&self) -> Option<(u64, u64)> {
+        let mut a = MlockOpArgs { op: 5, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::MlockOp, &mut a) };
+        (a.ok != 0).then_some((a.budget_bytes, a.locked_bytes))
+    }
+
     fn new_buffer_with_flags(&self, len: usize, flags: u64) -> Option<SharedBuffer> {
         let mut a = NewBufferArgs { len: len as u64, flags, ..Default::default() };
         // SAFETY: the entry's struct.

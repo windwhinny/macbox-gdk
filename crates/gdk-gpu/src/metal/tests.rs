@@ -5304,6 +5304,80 @@ kernel void main_cs(device uint *out [[buffer(0)]], uint tid [[thread_position_i
     outcome.unwrap_or_else(|e| panic!("{e}"));
 }
 
+/// The detile scratch pool keeps a buffer per slot as large as the largest
+/// upload it served. One no upload took for 2 s goes once the next upload
+/// comes: after a 64 MiB detile beside a small one, then 2.2 s idle, the
+/// next small detile leaves at least 48 MiB less allocated.
+#[test]
+fn idle_detile_scratch_is_released_on_the_next_upload() {
+    use gdk_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    let Some(m) = bridge("idle_detile_scratch_is_released_on_the_next_upload") else { return };
+    let upload = |side: u32| {
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: side,
+            height: side,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        let input = Memory::new(layout.size as usize);
+        let wrapped = m.wrap(input.at, input.len).expect("source buffer");
+        let tex = m
+            .texture(TextureArgs {
+                kind: texture::kind::TWO,
+                format: format::mtl::RGBA8_UNORM,
+                width: side.into(),
+                height: side.into(),
+                depth: 1,
+                levels: 1,
+                layers: 1,
+                samples: 1,
+                usage: 1,
+                storage: 2,
+                ..Default::default()
+            })
+            .expect("destination texture");
+        let (mut args, sub_base, _) = texture::build_gpu_detile_plan(&layout, tex.handle, side, side, false, 0, 0, 0, None)
+            .expect("gpu detile plan");
+        args.src_buf = wrapped.handle;
+        args.src_offset = sub_base as u64;
+        (input, wrapped, tex, args)
+    };
+    let run = |all: &[&stream::DetileUploadArgs]| {
+        let mut stream = Stream::default();
+        for args in all {
+            stream.detile_upload(args);
+            stream.barrier();
+        }
+        let serial = m.submit(&mut stream).expect("submit detiles");
+        assert!(m.wait(serial, Duration::from_secs(10)) >= serial);
+        assert_eq!(m.errors(), 0, "GPU detile failed");
+    };
+    let small = upload(128);
+    let large = upload(4096);
+    run(&[&small.3, &large.3]);
+    m.release(large.2.handle);
+    m.release(large.1.handle);
+    drop(large.0);
+    let before = m.current_allocated_bytes();
+    std::thread::sleep(Duration::from_millis(2200));
+    run(&[&small.3]);
+    let after = m.current_allocated_bytes();
+    assert!(
+        after + (48 << 20) <= before,
+        "allocated {} MiB before the idle upload, {} MiB after",
+        before >> 20,
+        after >> 20
+    );
+    m.release(small.2.handle);
+    m.release(small.1.handle);
+}
+
 #[test]
 fn gpu_detile_handles_more_than_sixteen_batches_in_one_submit() {
     use gdk_formats::texture::{Desc, Dimension, Layout, Swizzle};
@@ -6355,4 +6429,29 @@ fn a_physical_section_takes_ram_only_for_the_pages_written() {
     assert!(written.saturating_sub(made) >= 192 * MIB, "writing 256 MiB grew the footprint by {} MiB", (written - made) / MIB);
     // SAFETY: `view` owns its range, 64 KiB aligned.
     assert!(unsafe { crate::alias::metal_detach_view(view.at as usize, VIEW) });
+}
+
+#[test]
+fn the_memory_budget_leaves_out_memory_wrapped_without_a_copy() {
+    let Some(m) = bridge("the_memory_budget_leaves_out_memory_wrapped_without_a_copy") else { return };
+    let Some((owned0, _)) = m.pressure_bytes() else { return };
+    const GIB: usize = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    let alloc0 = m.current_allocated_bytes();
+
+    let title = Memory::new(GIB);
+    let wrap = m.wrap(title.at, GIB).expect("wrap");
+    let section = crate::alias::MetalPhysicalHeap::new(GIB).expect("MetalPhysicalHeap::new");
+    let (owned1, _) = m.pressure_bytes().expect("pressure bytes");
+    let alloc1 = m.current_allocated_bytes();
+    assert!(alloc1.saturating_sub(alloc0) >= 2 * GIB as u64 - 64 * MIB, "the device counted {} MiB", (alloc1 - alloc0) / MIB);
+    assert!(owned1.saturating_sub(owned0) < 64 * MIB, "the budget counted {} MiB of wrapped memory", (owned1 - owned0) / MIB);
+
+    let own = m.new_buffer(256 << 20).expect("buffer");
+    let (owned2, _) = m.pressure_bytes().expect("pressure bytes");
+    assert!(owned2.saturating_sub(owned1) >= 256 * MIB, "the budget missed our own buffer: {} MiB", (owned2 - owned1) / MIB);
+
+    m.release(own.handle);
+    m.release(wrap.handle);
+    drop(section);
 }
