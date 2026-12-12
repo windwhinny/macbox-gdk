@@ -135,7 +135,9 @@ pub(crate) struct ThreadQosArgs {
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct MlockOpArgs {
-    /// `0` = lock `[va, va + len)`, `1` = unlock `[va, va + len)`, `2` = stats.
+    /// `0` = lock `[va, va + len)`, `1` = unlock `[va, va + len)`, `2` = stats,
+    /// `3` = the device's allocated size, `4` = the process's physical
+    /// footprint (both in `budget_bytes`).
     pub(crate) op: u64,
     pub(crate) va: u64,
     pub(crate) len: u64,
@@ -294,6 +296,10 @@ pub(crate) struct PollMouseArgs {
 pub(crate) struct NewBufferArgs {
     pub(crate) len: u64,
     /// Bit 0 (`1`): skip zero-filling reused heap memory (caller overwrites).
+    /// Bit 1 (`2`): left out of Metal's residency set until first GPU use.
+    /// Bit 2 (`4`): pages on demand (anonymous memory wrapped without a
+    /// copy), for large buffers filled gradually; the length must be a
+    /// multiple of 16 KiB.
     pub(crate) flags: u64,
     pub(crate) ok: u64,
     pub(crate) handle: u64,

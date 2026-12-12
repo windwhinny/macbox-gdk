@@ -6310,3 +6310,49 @@ fn bridge_host_memory_returns_macos_counts() {
     assert!(compressor.is_some(), "expected vm.compressor_bytes_used");
     assert!(swap.is_some(), "expected vm.swapusage");
 }
+
+#[test]
+fn a_physical_section_takes_ram_only_for_the_pages_written() {
+    let Some(m) = bridge("a_physical_section_takes_ram_only_for_the_pages_written") else { return };
+    let Some(before) = m.footprint_bytes() else { return };
+    const LEN: usize = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    const VIEW: usize = 64 << 10;
+    let heap = crate::alias::MetalPhysicalHeap::new(LEN).expect("MetalPhysicalHeap::new");
+    // Resident, as the first GPU use of any of its slices makes it: that
+    // alone must not take the section's RAM.
+    m.set_resident(heap.slice(0).0, true);
+    let made = m.footprint_bytes().expect("footprint");
+    assert!(made.saturating_sub(before) < 128 * MIB, "a fresh resident 1 GiB section took {} MiB", (made - before) / MIB);
+
+    // A title view remapped onto pages nothing wrote yet shares them.
+    let view = Memory::new(VIEW);
+    let far = LEN - VIEW;
+    // SAFETY: `view` owns its range; the section outlives the remap.
+    assert!(unsafe { heap.alias_view(view.at as usize, far, VIEW) }, "alias_view failed");
+    assert_eq!(&view.bytes()[..64], &[0u8; 64]);
+    view.bytes()[..64].fill(0x5A);
+
+    // The GPU reads unwritten pages as zero and sees the view's writes.
+    let readback = m.new_buffer(128).expect("readback buffer");
+    let (handle, _, _) = heap.slice(0);
+    let mut s = Stream::default();
+    s.copy((handle, (LEN / 2) as u64), (readback.handle, 0), 64);
+    s.copy((handle, far as u64), (readback.handle, 64), 64);
+    let ser = m.submit(&mut s).expect("submit");
+    assert!(m.wait(ser, Duration::from_secs(5)) >= ser, "GPU copy did not finish");
+    let mut got = [0u8; 128];
+    // SAFETY: the copy finished above.
+    unsafe { std::ptr::copy_nonoverlapping(readback.cpu as *const u8, got.as_mut_ptr(), 128) };
+    m.release(readback.handle);
+    assert_eq!(&got[..64], &[0u8; 64], "an unwritten page read non-zero");
+    assert_eq!(&got[64..], &[0x5Au8; 64], "the GPU missed a write through the view");
+
+    // Writing pages is what takes RAM.
+    // SAFETY: `heap` owns `LEN` bytes at `cpu_address()`.
+    unsafe { std::ptr::write_bytes(heap.cpu_address() as *mut u8, 1, 256 << 20) };
+    let written = m.footprint_bytes().expect("footprint");
+    assert!(written.saturating_sub(made) >= 192 * MIB, "writing 256 MiB grew the footprint by {} MiB", (written - made) / MIB);
+    // SAFETY: `view` owns its range, 64 KiB aligned.
+    assert!(unsafe { crate::alias::metal_detach_view(view.at as usize, VIEW) });
+}

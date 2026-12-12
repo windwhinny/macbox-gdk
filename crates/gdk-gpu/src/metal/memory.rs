@@ -610,7 +610,7 @@ fn touch_used(w: &Wrap) {
 }
 
 /// Synchronized lazy residency promotion for `MetalPhysicalHeap` backing chunks
-/// allocated with `new_buffer_lazy`: multiple `wrap_slice` views share one
+/// allocated with `new_buffer_on_demand(.., true)`: multiple `wrap_slice` views share one
 /// chunk handle, so promotion happens once atomically on first GPU use.
 static LAZY_PHYS: Mutex<Option<std::collections::HashMap<Handle, std::sync::Arc<Once>>>> = Mutex::new(None);
 static LAZY_PHYS_COUNT: AtomicUsize = AtomicUsize::new(0);

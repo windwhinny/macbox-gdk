@@ -4394,6 +4394,34 @@ static NTSTATUS make_buffer(void *p)
         id<MTLBuffer> b = nil;
         int pooled = 0;
         int no_resident = (a->flags & 2) != 0;
+        // `flags & 4`: pages on demand. newBufferWithLength takes its whole
+        // length from the machine at once, touched or not; anonymous memory
+        // wrapped without a copy costs only the pages something writes, so
+        // a large XMem physical section the title fills gradually does not
+        // claim all of its RAM up front. Fresh anonymous pages read as zero.
+        if (a->flags & 4) {
+            if ((a->len & 0x3fffull) != 0) return 0;
+            size_t len = (size_t)a->len;
+            void *mem = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (mem == MAP_FAILED) return 0;
+            b = [device newBufferWithBytesNoCopy:mem length:len options:opts
+                                     deallocator:^(void *at, NSUInteger n) { munmap(at, n); }];
+            if (!b) {
+                munmap(mem, len);
+                return 0;
+            }
+            if (!no_resident) {
+                make_resident(b);
+                commit_residency_added_now();
+            }
+            atomic_fetch_add(&res_sbuf_cnt, 1);
+            atomic_fetch_add(&res_sbuf_bytes, (u64)b.allocatedSize);
+            a->handle = hand_out(b);
+            a->gpu = b.gpuAddress;
+            a->cpu = (u64)(uintptr_t)b.contents;
+            a->ok = 1;
+            return 0;
+        }
         // Suballocate 64 KiB-multiple sections up to 32 MiB from shared heaps
         // (64 MiB default, 8 MiB under tight_heaps); verify 16 KiB page
         // alignment required by mach_vm_remap. Lazy-resident physical chunks
@@ -5740,7 +5768,8 @@ static NTSTATUS watch_op(void *p)
 // 23: CPU memory wiring (mlock/munlock) for deferred CPU-only title commits,
 // preventing macOS VM compression and swap while enforcing a hard wired-RAM
 // headroom cap so the host OS always retains breathing room.
-// op: 0 = lock [va, va + len), 1 = unlock [va, va + len), 2 = query stats.
+// op: 0 = lock [va, va + len), 1 = unlock [va, va + len), 2 = query stats,
+// 3 = the device's allocated size, 4 = the process's physical footprint.
 struct mlock_op_args { u64 op, va, len, ok, locked_bytes, budget_bytes; };
 
 static u64 mlock_total_wire_cap(void)
@@ -5795,6 +5824,14 @@ static NTSTATUS mlock_op(void *p)
     if (a->op == 3) {
         a->budget_bytes = gpu_wired;
         a->locked_bytes = atomic_load_explicit(&mlock_locked_bytes, memory_order_relaxed);
+        a->ok = 1;
+        return 0;
+    }
+    if (a->op == 4) {
+        task_vm_info_data_t vm;
+        mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n) != KERN_SUCCESS) return 0;
+        a->budget_bytes = (u64)vm.phys_footprint;
         a->ok = 1;
         return 0;
     }

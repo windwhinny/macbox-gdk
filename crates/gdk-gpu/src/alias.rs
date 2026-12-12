@@ -823,7 +823,10 @@ pub struct MetalPhysicalHeap {
 
 impl MetalPhysicalHeap {
     /// Allocates a zeroed shared Metal buffer of `len` bytes (64 KiB aligned).
-    /// Unless `MACBOX_METAL_PHYS_LAZY=0`, the buffer stays out of Metal's wired
+    /// Its pages take RAM only once written: a title reserves its whole GPU
+    /// pool of physical pages at start and fills it as it streams, and a
+    /// buffer made at full size would claim all of it at once. Unless
+    /// `MACBOX_METAL_PHYS_LAZY=0`, the buffer also stays out of Metal's
     /// residency set until GPU work first translates a mapped slice into it.
     pub fn new(len: usize) -> Option<Self> {
         if len == 0 || !len.is_multiple_of(PAGE) {
@@ -837,7 +840,7 @@ impl MetalPhysicalHeap {
             )
         });
         let m = crate::metal::metal()?;
-        let buf = if lazy { m.new_buffer_lazy(len)? } else { m.new_buffer(len)? };
+        let buf = m.new_buffer_on_demand(len, lazy)?;
         if lazy {
             crate::metal::memory::register_lazy_phys_handle(buf.handle);
         }
