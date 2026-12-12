@@ -1997,9 +1997,9 @@ const COLD_MIN_LEN: usize = 1 << 20;
 fn cold_unresident_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !matches!(
+        let on = matches!(
             std::env::var("MACBOX_COLD_UNRESIDENT").ok().as_deref().map(str::trim),
-            Some("0" | "off" | "OFF" | "false" | "FALSE")
+            Some("1" | "on" | "ON" | "true" | "TRUE")
         );
         if on {
             tracing::info!(

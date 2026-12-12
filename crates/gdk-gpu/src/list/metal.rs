@@ -3409,15 +3409,15 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
 /// the step can still slip between samples. The extra draws can only add
 /// pixels, so it suits shaders whose writes are idempotent (atomic OR,
 /// min, max), as binning shaders are.
-/// `MACBOX_METAL_CONSERVATIVE`: samples per axis, 1 (off), 3 (half-pixel
-/// steps, the default) or 5 (quarter-pixel steps).
+/// `MACBOX_METAL_CONSERVATIVE`: samples per axis, 1 (off, the default),
+/// 3 (half-pixel steps, 9x draws) or 5 (quarter-pixel steps, 25x draws).
 fn conservative_offsets() -> &'static [(f32, f32)] {
     static OFFSETS: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
     OFFSETS.get_or_init(|| {
         let n = match std::env::var("MACBOX_METAL_CONSERVATIVE").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
-            Some(0 | 1) => 1,
+            Some(2 | 3) => 3,
             Some(4..) => 5,
-            _ => 3,
+            _ => 1,
         };
         conservative_grid(n)
     })

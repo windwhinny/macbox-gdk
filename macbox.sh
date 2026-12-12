@@ -233,7 +233,7 @@ apply_preset() {
             preset_val ENV_RENDER_SCALE MACBOX_RENDER_SCALE "0.75"
             preset_val ENV_SPILL_SHADERS MACBOX_SPILL_SHADERS "1"
             preset_val ENV_LAZY_CPU_WRAPS MACBOX_METAL_LAZY_CPU_WRAPS "1"
-            preset_val ENV_COLD_UNRESIDENT MACBOX_COLD_UNRESIDENT "1"
+            preset_val ENV_COLD_UNRESIDENT MACBOX_COLD_UNRESIDENT "0"
             preset_val ENV_RESIDENCY_DETACH MACBOX_METAL_RESIDENCY_DETACH "0"
             preset_val ENV_MLOCK_XMEM MACBOX_MLOCK_XMEM "0"
             preset_val ENV_TIGHT_HEAPS MACBOX_TIGHT_HEAPS "1"

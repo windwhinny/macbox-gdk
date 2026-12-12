@@ -1018,29 +1018,14 @@ impl Module {
                 .copied()
                 .filter(|&b| in_loop[b] && dominates(h, b))
                 .collect();
-            // Bound hoisting per loop so large high-VGPR loops do not stretch
-            // live ranges across the loop body and trigger Apple GPU stack spills.
-            let loop_insts: usize = loop_blocks.iter().map(|&b| self.blocks[b].body.len()).sum();
-            let large_loop = loop_insts > 48;
-            let hoist_cap: usize = if large_loop { 6 } else { 16 };
-            let mut hoisted_in_loop = 0usize;
             let mut again = true;
-            while again && hoisted_in_loop < hoist_cap {
+            while again {
                 again = false;
                 for &b in &loop_blocks {
                     let mut keep = Vec::with_capacity(self.blocks[b].body.len());
                     let body = std::mem::take(&mut self.blocks[b].body);
                     for i in body {
-                        let worth_hoisting = !large_loop
-                            || matches!(
-                                self.insts[i as usize].op,
-                                Op::Call(..)
-                                    | Op::Load(..)
-                                    | Op::Bin(Bin::SDiv | Bin::UDiv | Bin::URem | Bin::Mul, ..)
-                            );
-                        let safe_to_hoist = hoisted_in_loop < hoist_cap
-                            && worth_hoisting
-                            && self.class(&effects, i) == Effect::Pure
+                        let safe_to_hoist = self.class(&effects, i) == Effect::Pure
                             && (b == h
                                 || match self.insts[i as usize].op {
                                     // Integer div/rem may trap on /0; IEEE-754 float fdiv never
@@ -1085,7 +1070,6 @@ impl Module {
                                 self.blocks[pre].body.push(i);
                                 def_block[i as usize] = pre;
                                 hoisted = true;
-                                hoisted_in_loop += 1;
                                 again = true;
                                 continue;
                             }
