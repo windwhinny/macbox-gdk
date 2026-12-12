@@ -3183,7 +3183,10 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
         if let Some(p) = r.bind_draw() {
             match geometry {
                 Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
-                None => r.current.stream.draw(kind, first, vertices, instances, first_instance),
+                None => {
+                    r.current.stream.draw(kind, first, vertices, instances, first_instance);
+                    r.conservative_repeat(p, |s| s.draw(kind, first, vertices, instances, first_instance));
+                }
             }
             r.snap_after_call(p, "draw", u64::from(instances));
         }
@@ -3235,8 +3238,12 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                 None => {
                     let skip = u64::from(first) * if wide { 4 } else { 2 };
                     let offset = place.offset + skip;
-                    r.current.stream.draw_indexed(kind, indices, wide, (place.handle, offset), instances, base, first_instance);
-                    r.current.stream.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
+                    let emit = |s: &mut crate::metal::Stream| {
+                        s.draw_indexed(kind, indices, wide, (place.handle, offset), instances, base, first_instance);
+                        s.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
+                    };
+                    emit(&mut r.current.stream);
+                    r.conservative_repeat(p, emit);
                 }
             }
             r.snap_after_call(p, "draw_idx", u64::from(instances));
@@ -3249,6 +3256,7 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     with(this, |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
             r.current.stream.draw_mesh([x, y, z], p.threads);
+            r.conservative_repeat(p, |s| s.draw_mesh([x, y, z], p.threads));
             r.snap_after_call(p, "mesh", u64::from(x) * u64::from(y) * u64::from(z));
         }
     });
@@ -3391,7 +3399,67 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
     true
 }
 
+/// Sub-pixel viewport offsets a conservatively rasterized draw is repeated
+/// at. Metal has no conservative rasterization, and titles bin lights by
+/// drawing proxies at tile resolution with it on: a proxy that touches a
+/// tile without covering its center would otherwise drop the light from
+/// that whole tile. Shifting the viewport moves the pixel centers the draw
+/// samples over the pixel square (corners and edges included). This is
+/// close to, not exactly, overestimated coverage: a triangle smaller than
+/// the step can still slip between samples. The extra draws can only add
+/// pixels, so it suits shaders whose writes are idempotent (atomic OR,
+/// min, max), as binning shaders are.
+/// `MACBOX_METAL_CONSERVATIVE`: samples per axis, 1 (off), 3 (half-pixel
+/// steps, the default) or 5 (quarter-pixel steps).
+fn conservative_offsets() -> &'static [(f32, f32)] {
+    static OFFSETS: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
+    OFFSETS.get_or_init(|| {
+        let n = match std::env::var("MACBOX_METAL_CONSERVATIVE").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+            Some(0 | 1) => 1,
+            Some(4..) => 5,
+            _ => 3,
+        };
+        conservative_grid(n)
+    })
+}
+
+/// The `n` by `n` grid of offsets over [-0.5, 0.5] in both axes, without
+/// the origin (the draw itself).
+fn conservative_grid(n: u32) -> Vec<(f32, f32)> {
+    let steps: Vec<f32> = (0..n).map(|i| if n == 1 { 0.0 } else { -0.5 + i as f32 / (n - 1) as f32 }).collect();
+    let mut out = Vec::new();
+    for &dy in &steps {
+        for &dx in &steps {
+            if dx != 0.0 || dy != 0.0 {
+                out.push((dx, dy));
+            }
+        }
+    }
+    out
+}
+
 impl Recording {
+    /// Repeats a just-emitted draw (`emit`) at [`conservative_offsets`]
+    /// when pipeline `p` asked for conservative rasterization, then
+    /// restores the viewports.
+    fn conservative_repeat(&mut self, p: &crate::pipeline::metal::MetalPipeline, emit: impl Fn(&mut crate::metal::Stream)) {
+        let offsets = conservative_offsets();
+        if !p.raster.conservative || offsets.is_empty() || self.viewports.is_empty() {
+            return;
+        }
+        let base = self.viewports.clone();
+        let mut shifted = base.clone();
+        for &(dx, dy) in offsets {
+            for (s, b) in shifted.iter_mut().zip(&base) {
+                s[0] = b[0] + dx;
+                s[1] = b[1] + dy;
+            }
+            self.current.stream.viewports(&shifted);
+            emit(&mut self.current.stream);
+        }
+        self.current.stream.viewports(&base);
+    }
+
     fn snap_after_call(&mut self, p: &crate::pipeline::metal::MetalPipeline, kind_tag: &'static str, work: u64) {
         if !crate::snap::capturing() {
             return;
@@ -4967,16 +5035,27 @@ impl Recording {
             (3, _, _, _) if p.mesh => Indirect::Mesh { threads: p.threads },
             _ => return why(IndirectDrop::Mismatch),
         };
-        self.current.stream.indirect(what, at, stride, max, counted, widest);
-        fix_indirect(&mut self.current.stream);
-        // An indexed one's index buffer: operands 10 and 11 (plain) or operand 12 (geometry GPU address).
-        if let Some((_, _, _, _, va, len)) = index {
-            if geometry.is_some() {
-                self.current.stream.fix_gpu(12, va, len);
-            } else {
-                self.current.stream.fix_place(10, 11, va, len);
+        let emit = |s: &mut crate::metal::Stream| {
+            let what = match &what {
+                Indirect::Draw { primitive } => Indirect::Draw { primitive: *primitive },
+                Indirect::Indexed { primitive, wide, index } => Indirect::Indexed { primitive: *primitive, wide: *wide, index: *index },
+                Indirect::Mesh { threads } => Indirect::Mesh { threads: *threads },
+                Indirect::Geometry { sizes, indices } => Indirect::Geometry { sizes: *sizes, indices: *indices },
+                Indirect::Dispatch { .. } => return,
+            };
+            s.indirect(what, at, stride, max, counted, widest);
+            fix_indirect(s);
+            // An indexed one's index buffer: operands 10 and 11 (plain) or operand 12 (geometry GPU address).
+            if let Some((_, _, _, _, va, len)) = index {
+                if geometry.is_some() {
+                    s.fix_gpu(12, va, len);
+                } else {
+                    s.fix_place(10, 11, va, len);
+                }
             }
-        }
+        };
+        emit(&mut self.current.stream);
+        self.conservative_repeat(p, emit);
         let ind_tag = if kind == 3 { "ind_mesh" } else if kind == 1 { "ind_idx" } else { "ind_gfx" };
         self.snap_after_call(p, ind_tag, u64::from(max));
         true
@@ -6019,6 +6098,18 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn conservative_grid_covers_the_pixel_square() {
+        assert!(super::conservative_grid(1).is_empty());
+        let three = super::conservative_grid(3);
+        assert_eq!(three.len(), 8);
+        assert!(three.contains(&(-0.5, -0.5)) && three.contains(&(0.5, 0.5)) && three.contains(&(0.0, 0.5)));
+        assert!(!three.contains(&(0.0, 0.0)));
+        let five = super::conservative_grid(5);
+        assert_eq!(five.len(), 24);
+        assert!(five.contains(&(-0.25, 0.25)));
+    }
+
     use super::*;
     use super::super::CopyLocation;
     use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, test_texture_flags, texture_memory};
