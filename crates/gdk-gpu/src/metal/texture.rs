@@ -616,7 +616,7 @@ pub(crate) fn evict_unused(frame: u64) {
         let min_gpu_written_age: u64 = if pressure { 300 } else { 600 };
         let target_heavy = tb > target_high.saturating_add(512 << 20);
         let min_target_age: u64 = if (low_mem || target_heavy) && pressure {
-            240
+            120
         } else if pressure || target_evict_always {
             300
         } else {

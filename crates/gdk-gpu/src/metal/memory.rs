@@ -335,18 +335,27 @@ fn take_deferred_covering(va: usize) -> Option<(usize, usize, bool)> {
 /// Promotes any deferred or pressure-unwired range covering `va` back into
 /// `WRAPS`. Called on GPU pointer-page bitmap misses before `learn_missed_pages`.
 pub(crate) fn promote_deferred_at(va: u64) -> bool {
-    if DEFERRED_COUNT.load(Ordering::Relaxed) == 0 {
-        return false;
+    if DEFERRED_COUNT.load(Ordering::Relaxed) != 0
+        && let Some((ds, dl, locked)) = take_deferred_covering(va as usize)
+    {
+        DEFERRED_PROMOTED.fetch_add(1, Ordering::Relaxed);
+        wrap_one(ds, dl);
+        if locked && let Some(m) = super::metal() {
+            m.munlock_range(ds, dl);
+        }
+        return true;
     }
-    let Some((ds, dl, locked)) = take_deferred_covering(va as usize) else {
-        return false;
-    };
-    DEFERRED_PROMOTED.fetch_add(1, Ordering::Relaxed);
-    wrap_one(ds, dl);
-    if locked && let Some(m) = super::metal() {
-        m.munlock_range(ds, dl);
+    if LAZY_SLICE_COUNT.load(Ordering::Acquire) != 0 {
+        let table = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((start, w)) = table.find_wrap(va as usize)
+            && !w.owned
+            && w.is_lazy()
+        {
+            promote_lazy_slice(start, w);
+            return true;
+        }
     }
-    true
+    false
 }
 
 /// [`take_deferred_covering`] on `map` with split chunk `chunk` (0: off).
@@ -605,6 +614,29 @@ fn touch_used(w: &Wrap) {
 /// chunk handle, so promotion happens once atomically on first GPU use.
 static LAZY_PHYS: Mutex<Option<std::collections::HashMap<Handle, std::sync::Arc<Once>>>> = Mutex::new(None);
 static LAZY_PHYS_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LAZY_SLICE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn is_lazy_phys_handle(handle: Handle) -> bool {
+    if LAZY_PHYS_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let guard = LAZY_PHYS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().is_some_and(|m| m.contains_key(&handle))
+}
+
+#[inline]
+fn promote_lazy_slice(start: usize, w: &Wrap) {
+    promote_lazy_phys_handle(w.handle);
+    w.promote_if_lazy(|| {
+        LAZY_SLICE_COUNT.fetch_sub(1, Ordering::Relaxed);
+        if w.page_id().is_none()
+            && let Some(id) = super::pages::added(start as u64, w.len as u64, w.gpu)
+        {
+            w.set_page_id(Some(id));
+        }
+    });
+}
 
 pub(crate) fn register_lazy_phys_handle(handle: Handle) {
     let mut guard = LAZY_PHYS.lock().unwrap_or_else(|e| e.into_inner());
@@ -651,18 +683,19 @@ fn place_in(start: usize, w: &Wrap, va: usize) -> Place {
         w.touched.store(true, Ordering::Release);
     }
     if !w.owned {
-        promote_lazy_phys_handle(w.handle);
+        promote_lazy_slice(start, w);
+    } else {
+        w.promote_if_lazy(|| {
+            if let Some(m) = super::metal() {
+                m.set_resident(w.handle, true);
+            }
+            if w.page_id().is_none()
+                && let Some(id) = super::pages::added(start as u64, w.len as u64, w.gpu)
+            {
+                w.set_page_id(Some(id));
+            }
+        });
     }
-    w.promote_if_lazy(|| {
-        if let Some(m) = super::metal() {
-            m.set_resident(w.handle, true);
-        }
-        if w.page_id().is_none()
-            && let Some(id) = super::pages::added(start as u64, w.len as u64, w.gpu)
-        {
-            w.set_page_id(Some(id));
-        }
-    });
     touch_used(w);
     Place {
         handle: w.handle,
@@ -1783,12 +1816,13 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
         if !has_overlap(&map, at, len) {
             let adj_touched = map.range(..at).next_back().is_some_and(|(&s, w)| s + w.len == at && w.touched.load(Ordering::Acquire))
                 || map.get(&at.saturating_add(len)).is_some_and(|w| w.touched.load(Ordering::Acquire));
-            let id = super::pages::added(at as u64, len as u64, gpu);
-            if let Some(pid) = id
-                && !super::pages::exposed_or_covered_ids(&[pid]).is_empty()
-            {
-                promote_lazy_phys_handle(handle);
-            }
+            let lazy_phys = is_lazy_phys_handle(handle);
+            let id = if lazy_phys {
+                LAZY_SLICE_COUNT.fetch_add(1, Ordering::Release);
+                None
+            } else {
+                super::pages::added(at as u64, len as u64, gpu)
+            };
             map.insert(
                 at,
                 Wrap {
@@ -1800,7 +1834,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                     wrap_id: next_wrap_id(),
                     owned: false,
                     touched: AtomicBool::new(false),
-                    promotion: None,
+                    promotion: lazy_phys.then(Once::new),
                     last_used: AtomicU64::new(crate::frame::current()),
                 },
             );
@@ -1832,12 +1866,13 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
         }
         let adj_touched = map.range(..at).next_back().is_some_and(|(&s, w)| s + w.len == at && w.touched.load(Ordering::Acquire))
             || map.get(&at.saturating_add(len)).is_some_and(|w| w.touched.load(Ordering::Acquire));
-        let id = super::pages::added(at as u64, len as u64, gpu);
-        if let Some(pid) = id
-            && !super::pages::exposed_or_covered_ids(&[pid]).is_empty()
-        {
-            promote_lazy_phys_handle(handle);
-        }
+        let lazy_phys = is_lazy_phys_handle(handle);
+        let id = if lazy_phys {
+            LAZY_SLICE_COUNT.fetch_add(1, Ordering::Release);
+            None
+        } else {
+            super::pages::added(at as u64, len as u64, gpu)
+        };
         map.insert(
             at,
             Wrap {
@@ -1849,7 +1884,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                 wrap_id: next_wrap_id(),
                 owned: false,
                 touched: AtomicBool::new(false),
-                promotion: None,
+                promotion: lazy_phys.then(Once::new),
                 last_used: AtomicU64::new(crate::frame::current()),
             },
         );
@@ -3266,6 +3301,9 @@ fn remove_intervals_in(map: &mut WrapsTable, intervals: &[(usize, usize)]) -> Re
     overlapping.dedup();
     for start in overlapping {
         if let Some(w) = map.remove(&start) {
+            if !w.owned && w.is_lazy() {
+                LAZY_SLICE_COUNT.fetch_sub(1, Ordering::Relaxed);
+            }
             removed.any_unmapped = true;
             let mut exposed = false;
             if let Some(id) = w.page_id() {
