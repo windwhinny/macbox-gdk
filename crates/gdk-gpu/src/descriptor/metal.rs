@@ -1171,7 +1171,7 @@ impl MetalHeap {
             return;
         }
         let timed = crate::metal::queue::stats_timing_on();
-        let (changed, scanned) = if slots_n >= 16_384 {
+        let (changed, scanned) = if slots_n >= 4_096 {
             use rayon::prelude::*;
             let workers = rayon::current_num_threads().clamp(1, 6);
             let parts: Vec<(Vec<u32>, u64)> = if ranges.len() >= workers {
