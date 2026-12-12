@@ -1599,7 +1599,7 @@ impl Recording {
                             mark_unk(&mut acc, is_uav, false);
                         }
                     }
-                    RootType::Table if u.stride == 0 => {
+                    RootType::Table => {
                         let resolved = match last_slot {
                             Some((s, h, st, en, sp, tw)) if s == u.slot => Some((h, st, en, sp, tw)),
                             _ => {

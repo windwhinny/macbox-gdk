@@ -391,6 +391,10 @@ impl Owners {
     /// Adds `delta` to the cover of the pages `[start, start + len)` touches,
     /// naming or unnaming those it changes.
     fn cover(&mut self, start: u64, len: u64, delta: i32) {
+        self.cover_inner(start, len, delta, true);
+    }
+
+    fn cover_inner(&mut self, start: u64, len: u64, delta: i32, mark_exposed: bool) {
         for (page, _) in pages(start, len) {
             let Some(entry) = self.entry(page, delta > 0) else { continue };
             let count = &mut self.blocks[entry / BLOCK - 1].covered[entry % BLOCK];
@@ -403,7 +407,8 @@ impl Owners {
                 let mask = 1u64 << (p & 63);
                 if after {
                     let named = self.named(entry);
-                    if let Some((id, _)) = named
+                    if mark_exposed
+                        && let Some((id, _)) = named
                         && let Some(Some(n)) = self.ids.get_mut(id as usize)
                     {
                         n.exposed = true;
@@ -592,7 +597,7 @@ pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
     {
         n.covered = true;
         o.ids[id as usize] = Some(n);
-        o.cover(n.va, n.len, 1);
+        o.cover_inner(n.va, n.len, 1, false);
     }
     Some(id)
 }
@@ -734,7 +739,7 @@ pub(crate) fn unmap(id: u32, va: u64, len: u64, best: impl Fn(u64, u64) -> Optio
             o.cover(start, end - start, -1);
         }
     }
-    (true, was.exposed)
+    (true, was.exposed || was.covered)
 }
 
 /// Allocates a descriptor-heap pair slot (`len` bytes at GPU address `gpu`)

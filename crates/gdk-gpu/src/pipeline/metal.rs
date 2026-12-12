@@ -133,7 +133,10 @@ impl ComputeAccess {
             }
             let is_buf = matches!(u.root, RootType::Descriptor) || u.dwords == 4 || matches!(u.kind, ResourceType::Cbv);
             let is_tex = u.dwords == 8;
-            let dynamic = u.stride != 0;
+            // `UsedResource.stride` is the element byte stride of structured/typed
+            // buffers, not dynamic descriptor-table indexing (bindless dynamic access
+            // is signaled via `RootType::ResourceHeap` / `t.host.heap_writes` above).
+            let dynamic = false;
             if is_buf || !is_tex {
                 out.read_mask |= 1;
                 if dynamic {

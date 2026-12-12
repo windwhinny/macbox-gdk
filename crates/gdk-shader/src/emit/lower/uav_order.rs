@@ -67,7 +67,7 @@ fn res_bit(idx: Option<usize>) -> u64 {
 
 #[inline]
 fn mask_conflicts(written: u64, res: u64) -> bool {
-    written != 0 && (res == ALL_RES || (written & ALL_RES) != 0 || (written & res) != 0)
+    written != 0 && res != 0 && ((res & ALL_RES) != 0 || (written & ALL_RES) != 0 || (written & res) != 0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

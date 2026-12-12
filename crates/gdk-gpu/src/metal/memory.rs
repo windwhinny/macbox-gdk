@@ -361,6 +361,12 @@ pub(crate) fn promote_deferred_at(va: u64) -> bool {
             return true;
         }
     }
+    if COLD_OUT_COUNT.load(Ordering::Acquire) != 0 {
+        let table = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, w)) = table.find_wrap(va as usize) {
+            ensure_resident(w.handle);
+        }
+    }
     false
 }
 
@@ -2018,6 +2024,7 @@ fn note_page_used(va: u64, len: u64) {
 /// Wraps temporarily removed from Metal's residency set (`MACBOX_COLD_UNRESIDENT=1`)
 /// so macOS can compress/reclaim untouched title memory on tight-RAM hosts.
 static COLD_OUT: Mutex<Option<std::collections::HashMap<Handle, usize>>> = Mutex::new(None);
+static COLD_UNCOVERED: Mutex<Option<std::collections::HashMap<Handle, u64>>> = Mutex::new(None);
 static COLD_OUT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static COLD_BACK: AtomicU64 = AtomicU64::new(0);
 const COLD_FRAMES: u32 = 300;
@@ -2149,6 +2156,9 @@ fn cold_unresident_pass(frame: u64) {
         let pin_state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let mut guard = COLD_OUT.lock().unwrap_or_else(|e| e.into_inner());
         let out = guard.get_or_insert_with(std::collections::HashMap::new);
+        let mut uncov_guard = COLD_UNCOVERED.lock().unwrap_or_else(|e| e.into_inner());
+        let uncov = uncov_guard.get_or_insert_with(std::collections::HashMap::new);
+        let completed_serial = m.completed();
         for (start, len, h, pid) in eligible {
             let still_cold = !pid.is_some_and(|id| recheck_exposed.contains(&id))
                 && !pin_state.as_ref().is_some_and(|s| s.counts.contains_key(&h))
@@ -2158,18 +2168,26 @@ fn cold_unresident_pass(frame: u64) {
                         && frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) >= u64::from(COLD_FRAMES)
                 });
             if !still_cold {
+                uncov.remove(&h);
                 continue;
             }
             if let Some(id) = pid
                 && recheck_covered.contains(&id)
             {
-                // Phase 1: remove proactive page-table coverage now; next pass
-                // (60 frames later, well after all in-flight GPU work finishes)
-                // will unresident + MADV_PAGEOUT it safely.
+                // Phase 1: remove proactive page-table coverage now and record
+                // the current GPU submission serial; Phase 2 will only unresident
+                // + MADV_PAGEOUT once `m.completed() >= uncover_serial`.
                 if super::pages::uncover_proactive_if_unexposed(id) {
+                    uncov.insert(h, super::queue::pending_token());
                     uncovered += 1;
                 }
                 continue;
+            }
+            if let Some(&req_serial) = uncov.get(&h) {
+                if completed_serial < req_serial {
+                    continue;
+                }
+                uncov.remove(&h);
             }
             if out.insert(h, len).is_none() {
                 COLD_OUT_COUNT.fetch_add(1, Ordering::Release);
